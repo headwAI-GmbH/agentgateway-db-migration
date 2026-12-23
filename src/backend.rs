@@ -13,6 +13,22 @@ pub enum Db {
     Postgres(PgConnection),
 }
 
+/// Keyset cursor for stable paging on a static source.
+#[derive(Debug, Clone)]
+pub enum PageCursor {
+    SqliteRowid(i64),
+    PostgresCtid(String),
+}
+
+/// One source page plus the cursor of its last row.
+#[derive(Debug)]
+pub struct JsonPage {
+    pub rows: Vec<Map<String, Value>>,
+    pub next_cursor: Option<PageCursor>,
+}
+
+const PAGE_CURSOR_COL: &str = "__migrate_cursor";
+
 impl Db {
     pub async fn connect(db: &DatabaseUrl) -> Result<Self> {
         match db.kind {
@@ -170,17 +186,25 @@ impl Db {
         Ok(())
     }
 
-    /// Fetch one page of rows. Uses a stable physical order so OFFSET paging is safe
-    /// on a static source (SQLite `rowid`, Postgres `ctid`).
+    /// Fetch one page of rows after `cursor`.
+    ///
+    /// Pages with a keyset (`rowid` / `ctid`), not `LIMIT ... OFFSET`. SQLite and
+    /// Postgres implement OFFSET by walking and discarding the first N rows, so
+    /// each later batch gets slower and a full table copy becomes quadratic.
+    /// `WHERE rowid > last` / `WHERE ctid > last` seeks from the previous page
+    /// and stays cheap on large request-log tables.
     pub async fn fetch_rows_json_page(
         &mut self,
         table: &str,
         columns: &[String],
         limit: i64,
-        offset: i64,
-    ) -> Result<Vec<Map<String, Value>>> {
+        cursor: Option<&PageCursor>,
+    ) -> Result<JsonPage> {
         if columns.is_empty() || limit <= 0 {
-            return Ok(vec![]);
+            return Ok(JsonPage {
+                rows: vec![],
+                next_cursor: None,
+            });
         }
         let cols = columns
             .iter()
@@ -189,23 +213,64 @@ impl Db {
             .join(", ");
         match self {
             Self::Sqlite(conn) => {
-                let sql = format!("SELECT {cols} FROM \"{table}\" ORDER BY rowid LIMIT ? OFFSET ?");
-                let rows = sqlx::query(&sql)
-                    .bind(limit)
-                    .bind(offset)
-                    .fetch_all(&mut *conn)
-                    .await?;
-                Ok(rows.iter().map(sqlite_row_to_json).collect())
+                if matches!(cursor, Some(PageCursor::PostgresCtid(_))) {
+                    bail!("sqlite page cursor must be a rowid");
+                }
+                let last_rowid = match cursor {
+                    Some(PageCursor::SqliteRowid(rowid)) => Some(*rowid),
+                    _ => None,
+                };
+                // Keyset on the implicit integer PK: OFFSET would SCAN from row 1
+                // on every batch. rowid order is stable while the source is idle.
+                let sql = if last_rowid.is_some() {
+                    format!(
+                        "SELECT rowid AS \"{PAGE_CURSOR_COL}\", {cols} FROM \"{table}\" \
+                         WHERE rowid > ? ORDER BY rowid LIMIT ?"
+                    )
+                } else {
+                    format!(
+                        "SELECT rowid AS \"{PAGE_CURSOR_COL}\", {cols} FROM \"{table}\" \
+                         ORDER BY rowid LIMIT ?"
+                    )
+                };
+                let mut query = sqlx::query(&sql);
+                if let Some(rowid) = last_rowid {
+                    query = query.bind(rowid);
+                }
+                let rows = query.bind(limit).fetch_all(&mut *conn).await?;
+                sqlite_page(rows)
             }
             Self::Postgres(conn) => {
-                let sql =
-                    format!("SELECT {cols} FROM \"{table}\" ORDER BY ctid LIMIT $1 OFFSET $2");
-                let rows = sqlx::query(&sql)
-                    .bind(limit)
-                    .bind(offset)
-                    .fetch_all(&mut *conn)
-                    .await?;
-                Ok(rows.iter().map(pg_row_to_json).collect())
+                if matches!(cursor, Some(PageCursor::SqliteRowid(_))) {
+                    bail!("postgres page cursor must be a ctid");
+                }
+                let last_ctid = match cursor {
+                    Some(PageCursor::PostgresCtid(ctid)) => Some(ctid.as_str()),
+                    _ => None,
+                };
+                // Same keyset idea as SQLite rowid: OFFSET would re-read skipped
+                // heap tuples on every page. ctid is stable for a static source.
+                let sql = if last_ctid.is_some() {
+                    format!(
+                        "SELECT ctid::text AS \"{PAGE_CURSOR_COL}\", {cols} FROM \"{table}\" \
+                         WHERE ctid > $1::tid ORDER BY ctid LIMIT $2"
+                    )
+                } else {
+                    format!(
+                        "SELECT ctid::text AS \"{PAGE_CURSOR_COL}\", {cols} FROM \"{table}\" \
+                         ORDER BY ctid LIMIT $1"
+                    )
+                };
+                let rows = if let Some(ctid) = last_ctid {
+                    sqlx::query(&sql)
+                        .bind(ctid)
+                        .bind(limit)
+                        .fetch_all(&mut *conn)
+                        .await?
+                } else {
+                    sqlx::query(&sql).bind(limit).fetch_all(&mut *conn).await?
+                };
+                postgres_page(rows)
             }
         }
     }
@@ -243,6 +308,42 @@ impl Db {
         }
         Ok(())
     }
+}
+
+fn sqlite_page(rows: Vec<SqliteRow>) -> Result<JsonPage> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut next_cursor = None;
+    for row in &rows {
+        let rowid: i64 = row
+            .try_get(PAGE_CURSOR_COL)
+            .context("read sqlite page rowid")?;
+        next_cursor = Some(PageCursor::SqliteRowid(rowid));
+        let mut map = sqlite_row_to_json(row);
+        map.remove(PAGE_CURSOR_COL);
+        out.push(map);
+    }
+    Ok(JsonPage {
+        rows: out,
+        next_cursor,
+    })
+}
+
+fn postgres_page(rows: Vec<PgRow>) -> Result<JsonPage> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut next_cursor = None;
+    for row in &rows {
+        let ctid: String = row
+            .try_get(PAGE_CURSOR_COL)
+            .context("read postgres page ctid")?;
+        next_cursor = Some(PageCursor::PostgresCtid(ctid));
+        let mut map = pg_row_to_json(row);
+        map.remove(PAGE_CURSOR_COL);
+        out.push(map);
+    }
+    Ok(JsonPage {
+        rows: out,
+        next_cursor,
+    })
 }
 
 fn sqlite_row_to_json(row: &SqliteRow) -> Map<String, Value> {

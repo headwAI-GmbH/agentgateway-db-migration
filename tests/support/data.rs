@@ -142,20 +142,22 @@ pub async fn sample_request_ids(db: &DatabaseUrl) -> Result<Vec<String>> {
     }
     let cols = vec!["id".to_string()];
     let mut ids = Vec::new();
-    let mut offset = 0_i64;
+    // Same keyset pager as the migrator; OFFSET would rescan skipped rows.
+    let mut cursor = None;
     loop {
-        let rows = conn
-            .fetch_rows_json_page("request_logs", &cols, 1_000, offset)
+        let page = conn
+            .fetch_rows_json_page("request_logs", &cols, 1_000, cursor.as_ref())
             .await?;
-        if rows.is_empty() {
+        if page.rows.is_empty() {
             break;
         }
-        let n = rows.len() as i64;
+        let n = page.rows.len() as i64;
         ids.extend(
-            rows.into_iter()
+            page.rows
+                .into_iter()
                 .filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(str::to_string)),
         );
-        offset += n;
+        cursor = page.next_cursor;
         if n < 1_000 {
             break;
         }

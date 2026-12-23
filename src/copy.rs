@@ -100,28 +100,30 @@ async fn copy_table(source: &mut Db, target: &mut Db, table: &str) -> Result<Tab
         plural(batches, "batch", "batches")
     );
 
-    let mut offset = 0_i64;
+    // Advance by the last source rowid/ctid. OFFSET paging would rescan the
+    // already-copied prefix on every batch and dominate runtime on large tables.
+    let mut cursor = None;
     let mut seen = 0_usize;
     let mut inserted = 0_usize;
     let mut batch = 0_usize;
     loop {
-        let rows = source
-            .fetch_rows_json_page(table, &columns, PAGE_SIZE, offset)
+        let page = source
+            .fetch_rows_json_page(table, &columns, PAGE_SIZE, cursor.as_ref())
             .await
-            .with_context(|| format!("read source {table} offset {offset}"))?;
-        if rows.is_empty() {
+            .with_context(|| format!("read source {table} batch {}", batch + 1))?;
+        if page.rows.is_empty() {
             break;
         }
-        let page_len = rows.len() as i64;
+        let page_len = page.rows.len() as i64;
         batch += 1;
         let (page_seen, page_inserted) = target
-            .insert_rows_json(table, &columns, &rows)
+            .insert_rows_json(table, &columns, &page.rows)
             .await
             .with_context(|| format!("write target {table} batch {batch}"))?;
         seen += page_seen;
         inserted += page_inserted;
         log::info!("{table}: batch {batch} of {batches} processed");
-        offset += page_len;
+        cursor = page.next_cursor;
         if page_len < PAGE_SIZE {
             break;
         }
