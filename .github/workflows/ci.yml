@@ -9,6 +9,8 @@ env:
   CARGO_TERM_COLOR: always
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  # Latest AGW version the e2e tests run against. Release tags are this version plus a suffix, e.g. 1.8.1-1.
+  AGW_VERSION: "1.8.1"
 
 jobs:
   test:
@@ -22,7 +24,7 @@ jobs:
 
       - name: Pull e2e images
         run: |
-          docker pull cr.agentgateway.dev/agentgateway:v1.8.1
+          docker pull cr.agentgateway.dev/agentgateway:v${{ env.AGW_VERSION }}
           docker pull postgres:19
 
       - name: Test
@@ -30,13 +32,24 @@ jobs:
 
   image:
     needs: test
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check release tag matches tested AGW version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "$tag" =~ ^${AGW_VERSION}-[0-9]+$ ]]; then
+            echo "release tag must be ${AGW_VERSION}-<n>, got ${tag}" >&2
+            exit 1
+          fi
+
+      - uses: docker/setup-qemu-action@v3
 
       - uses: docker/setup-buildx-action@v3
 
@@ -50,15 +63,18 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # Publish :main and :latest on main, or the git tag (e.g. 1.8.1-1). No SHA tags.
+          flavor: |
+            latest=false
           tags: |
-            type=ref,event=branch
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=ref,event=tag
-            type=sha,prefix=
-            type=raw,value=latest,enable={{is_default_branch}}
 
       - uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

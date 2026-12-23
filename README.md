@@ -54,7 +54,14 @@ docker run --rm --network host \
   --target-db 'postgres://agw:agw@127.0.0.1:5432/agw'
 ```
 
-GitHub Actions runs the tests on every push and pull request. After a successful push, it builds this image and publishes it to `ghcr.io/<owner>/agentgateway-db-migration`.
+GitHub Actions runs the tests on every push and pull request. A successful push to `main` publishes `ghcr.io/<owner>/agentgateway-db-migration:main` and `:latest` for `linux/amd64` and `linux/arm64`. Commit SHAs are not published as image tags.
+
+Release images use the tested agentgateway version plus a suffix, for example `1.8.1-1`. Push that value as a git tag to build and publish the same image tag:
+
+```bash
+git tag 1.8.1-1
+git push origin 1.8.1-1
+```
 
 ## License
 
