@@ -5,7 +5,10 @@ use sqlx::postgres::PgConnectOptions;
 use sqlx::postgres::PgRow;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Column, ConnectOptions, PgConnection, QueryBuilder, Row, SqliteConnection, TypeInfo};
+use sqlx::{
+    AssertSqlSafe, Column, ConnectOptions, PgConnection, QueryBuilder, Row, SqliteConnection,
+    TypeInfo,
+};
 use std::str::FromStr;
 
 pub enum Db {
@@ -129,7 +132,10 @@ impl Db {
     pub async fn column_types(&mut self, table: &str) -> Result<Vec<(String, String)>> {
         match self {
             Self::Sqlite(conn) => {
-                let rows = sqlx::query(&format!("PRAGMA table_info(\"{table}\")"))
+                let rows = sqlx::query(AssertSqlSafe(format!(
+                    "PRAGMA table_info({})",
+                    quote_ident(table)
+                )))
                     .fetch_all(&mut *conn)
                     .await?;
                 Ok(rows
@@ -160,13 +166,13 @@ impl Db {
     }
 
     pub async fn count(&mut self, table: &str) -> Result<i64> {
-        let sql = format!("SELECT COUNT(*) FROM \"{table}\"");
+        let sql = format!("SELECT COUNT(*) FROM {}", quote_ident(table));
         match self {
-            Self::Sqlite(conn) => Ok(sqlx::query_as::<_, (i64,)>(&sql)
+            Self::Sqlite(conn) => Ok(sqlx::query_as::<_, (i64,)>(AssertSqlSafe(sql))
                 .fetch_one(&mut *conn)
                 .await?
                 .0),
-            Self::Postgres(conn) => Ok(sqlx::query_as::<_, (i64,)>(&sql)
+            Self::Postgres(conn) => Ok(sqlx::query_as::<_, (i64,)>(AssertSqlSafe(sql))
                 .fetch_one(&mut *conn)
                 .await?
                 .0),
@@ -174,13 +180,13 @@ impl Db {
     }
 
     pub async fn delete_all(&mut self, table: &str) -> Result<()> {
-        let sql = format!("DELETE FROM \"{table}\"");
+        let sql = format!("DELETE FROM {}", quote_ident(table));
         match self {
             Self::Sqlite(conn) => {
-                sqlx::query(&sql).execute(&mut *conn).await?;
+                sqlx::query(AssertSqlSafe(sql)).execute(&mut *conn).await?;
             }
             Self::Postgres(conn) => {
-                sqlx::query(&sql).execute(&mut *conn).await?;
+                sqlx::query(AssertSqlSafe(sql)).execute(&mut *conn).await?;
             }
         }
         Ok(())
@@ -208,7 +214,7 @@ impl Db {
         }
         let cols = columns
             .iter()
-            .map(|c| format!("\"{c}\""))
+            .map(|c| quote_ident(c))
             .collect::<Vec<_>>()
             .join(", ");
         match self {
@@ -222,18 +228,19 @@ impl Db {
                 };
                 // Keyset on the implicit integer PK: OFFSET would SCAN from row 1
                 // on every batch. rowid order is stable while the source is idle.
+                let table = quote_ident(table);
                 let sql = if last_rowid.is_some() {
                     format!(
-                        "SELECT rowid AS \"{PAGE_CURSOR_COL}\", {cols} FROM \"{table}\" \
+                        "SELECT rowid AS \"{PAGE_CURSOR_COL}\", {cols} FROM {table} \
                          WHERE rowid > ? ORDER BY rowid LIMIT ?"
                     )
                 } else {
                     format!(
-                        "SELECT rowid AS \"{PAGE_CURSOR_COL}\", {cols} FROM \"{table}\" \
+                        "SELECT rowid AS \"{PAGE_CURSOR_COL}\", {cols} FROM {table} \
                          ORDER BY rowid LIMIT ?"
                     )
                 };
-                let mut query = sqlx::query(&sql);
+                let mut query = sqlx::query(AssertSqlSafe(sql));
                 if let Some(rowid) = last_rowid {
                     query = query.bind(rowid);
                 }
@@ -250,25 +257,29 @@ impl Db {
                 };
                 // Same keyset idea as SQLite rowid: OFFSET would re-read skipped
                 // heap tuples on every page. ctid is stable for a static source.
+                let table = quote_ident(table);
                 let sql = if last_ctid.is_some() {
                     format!(
-                        "SELECT ctid::text AS \"{PAGE_CURSOR_COL}\", {cols} FROM \"{table}\" \
+                        "SELECT ctid::text AS \"{PAGE_CURSOR_COL}\", {cols} FROM {table} \
                          WHERE ctid > $1::tid ORDER BY ctid LIMIT $2"
                     )
                 } else {
                     format!(
-                        "SELECT ctid::text AS \"{PAGE_CURSOR_COL}\", {cols} FROM \"{table}\" \
+                        "SELECT ctid::text AS \"{PAGE_CURSOR_COL}\", {cols} FROM {table} \
                          ORDER BY ctid LIMIT $1"
                     )
                 };
                 let rows = if let Some(ctid) = last_ctid {
-                    sqlx::query(&sql)
+                    sqlx::query(AssertSqlSafe(sql))
                         .bind(ctid)
                         .bind(limit)
                         .fetch_all(&mut *conn)
                         .await?
                 } else {
-                    sqlx::query(&sql).bind(limit).fetch_all(&mut *conn).await?
+                    sqlx::query(AssertSqlSafe(sql))
+                        .bind(limit)
+                        .fetch_all(&mut *conn)
+                        .await?
                 };
                 postgres_page(rows)
             }
@@ -300,14 +311,19 @@ impl Db {
     pub async fn exec(&mut self, sql: &str) -> Result<()> {
         match self {
             Self::Sqlite(conn) => {
-                sqlx::query(sql).execute(&mut *conn).await?;
+                sqlx::query(AssertSqlSafe(sql)).execute(&mut *conn).await?;
             }
             Self::Postgres(conn) => {
-                sqlx::query(sql).execute(&mut *conn).await?;
+                sqlx::query(AssertSqlSafe(sql)).execute(&mut *conn).await?;
             }
         }
         Ok(())
     }
+}
+
+/// Quote a SQL identifier. Table and column names cannot be bind parameters.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 fn sqlite_page(rows: Vec<SqliteRow>) -> Result<JsonPage> {
@@ -506,12 +522,13 @@ async fn insert_sqlite_rows(
     columns: &[String],
     rows: &[Map<String, Value>],
 ) -> Result<usize> {
-    let mut qb = QueryBuilder::<sqlx::Sqlite>::new(format!("INSERT OR IGNORE INTO \"{table}\" ("));
+    let mut qb =
+        QueryBuilder::<sqlx::Sqlite>::new(format!("INSERT OR IGNORE INTO {} (", quote_ident(table)));
     for (i, c) in columns.iter().enumerate() {
         if i > 0 {
             qb.push(", ");
         }
-        qb.push(format!("\"{c}\""));
+        qb.push(quote_ident(c));
     }
     qb.push(") VALUES ");
     for (ri, row) in rows.iter().enumerate() {
@@ -535,7 +552,7 @@ async fn insert_sqlite_rows(
     Ok(result.rows_affected() as usize)
 }
 
-fn push_sqlite_bind(qb: &mut QueryBuilder<'_, sqlx::Sqlite>, v: &Value) -> Result<()> {
+fn push_sqlite_bind(qb: &mut QueryBuilder<sqlx::Sqlite>, v: &Value) -> Result<()> {
     match v {
         Value::Null => {
             qb.push_bind(None::<String>);
@@ -573,12 +590,13 @@ async fn insert_postgres_rows(
     rows: &[Map<String, Value>],
     type_map: &std::collections::HashMap<String, String>,
 ) -> Result<usize> {
-    let mut qb = QueryBuilder::<sqlx::Postgres>::new(format!("INSERT INTO \"{table}\" ("));
+    let mut qb =
+        QueryBuilder::<sqlx::Postgres>::new(format!("INSERT INTO {} (", quote_ident(table)));
     for (i, c) in columns.iter().enumerate() {
         if i > 0 {
             qb.push(", ");
         }
-        qb.push(format!("\"{c}\""));
+        qb.push(quote_ident(c));
     }
     qb.push(") VALUES ");
     for (ri, row) in rows.iter().enumerate() {
@@ -621,7 +639,7 @@ fn pg_cast(udt: &str) -> String {
     }
 }
 
-fn push_pg_bind(qb: &mut QueryBuilder<'_, sqlx::Postgres>, v: &Value, udt: &str) -> Result<()> {
+fn push_pg_bind(qb: &mut QueryBuilder<sqlx::Postgres>, v: &Value, udt: &str) -> Result<()> {
     match v {
         Value::Null => {
             qb.push("NULL");
