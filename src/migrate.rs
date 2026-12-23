@@ -14,10 +14,10 @@ pub async fn migrate(opts: MigrateOptions) -> Result<()> {
     let source_db = DatabaseUrl::parse(&opts.source_db).context("parse source db")?;
     let target_db = DatabaseUrl::parse(&opts.target_db).context("parse target db")?;
 
-    eprintln!("source: {:?} ({})", source_db.kind, display_url(&source_db));
-    eprintln!("target: {:?} ({})", target_db.kind, display_url(&target_db));
+    log::info!("source: {:?} ({})", source_db.kind, display_url(&source_db));
+    log::info!("target: {:?} ({})", target_db.kind, display_url(&target_db));
 
-    eprintln!("1/2 connect and validate");
+    log::info!("1/2 connect and validate");
     let mut source = Db::connect(&source_db)
         .await
         .context("connect source (must exist and be reachable)")?;
@@ -26,14 +26,14 @@ pub async fn migrate(opts: MigrateOptions) -> Result<()> {
         .context("connect target (must exist, be reachable, and already have AGW schema)")?;
 
     let tables = tables_to_copy(&mut source, &mut target).await?;
-    eprintln!("tables: {}", tables.join(", "));
+    log::info!("tables: {}", tables.join(", "));
 
-    eprintln!("2/2 copy application data");
+    log::info!("2/2 copy application data");
     copy_data(&mut source, &mut target, &tables)
         .await
         .context("copy data")?;
 
-    eprintln!("migration complete");
+    log::info!("migration complete");
     Ok(())
 }
 

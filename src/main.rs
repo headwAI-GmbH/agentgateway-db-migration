@@ -19,6 +19,10 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .format_timestamp_millis()
+        .format_target(false)
+        .init();
     let cli = Cli::parse();
     migrate(MigrateOptions {
         source_db: cli.source_db,

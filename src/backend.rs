@@ -1,9 +1,12 @@
 use crate::db_url::{BackendKind, DatabaseUrl};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Number, Value};
+use sqlx::postgres::PgConnectOptions;
 use sqlx::postgres::PgRow;
+use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Column, Connection, PgConnection, QueryBuilder, Row, SqliteConnection, TypeInfo};
+use sqlx::{Column, ConnectOptions, PgConnection, QueryBuilder, Row, SqliteConnection, TypeInfo};
+use std::str::FromStr;
 
 pub enum Db {
     Sqlite(SqliteConnection),
@@ -19,13 +22,21 @@ impl Db {
                     bail!("sqlite database does not exist: {}", path.display());
                 }
                 let url = format!("sqlite://{}?mode=rw", path.display());
-                let conn = SqliteConnection::connect(&url)
+                let opts = SqliteConnectOptions::from_str(&url)
+                    .with_context(|| format!("parse sqlite {url}"))?
+                    .disable_statement_logging();
+                let conn = opts
+                    .connect()
                     .await
                     .with_context(|| format!("connect sqlite {url}"))?;
                 Ok(Self::Sqlite(conn))
             }
             BackendKind::Postgres => {
-                let conn = PgConnection::connect(&db.url)
+                let opts = PgConnectOptions::from_str(&db.url)
+                    .with_context(|| format!("parse postgres {}", db.url))?
+                    .disable_statement_logging();
+                let conn = opts
+                    .connect()
                     .await
                     .with_context(|| format!("connect postgres {}", db.url))?;
                 Ok(Self::Postgres(conn))
@@ -199,7 +210,7 @@ impl Db {
         }
     }
 
-    /// Insert rows, ignoring unique/PK conflicts (idempotent re-runs).
+    /// Insert a batch of rows, ignoring unique/PK conflicts (idempotent re-runs).
     /// Returns `(seen, inserted)`.
     pub async fn insert_rows_json(
         &mut self,
@@ -207,20 +218,17 @@ impl Db {
         columns: &[String],
         rows: &[Map<String, Value>],
     ) -> Result<(usize, usize)> {
+        if rows.is_empty() {
+            return Ok((0, 0));
+        }
         let types = self.column_types(table).await?;
         let type_map: std::collections::HashMap<String, String> = types.into_iter().collect();
-        let mut inserted = 0;
-        for row in rows {
-            let wrote = match self {
-                Self::Sqlite(conn) => insert_sqlite(conn, table, columns, row).await?,
-                Self::Postgres(conn) => {
-                    insert_postgres(conn, table, columns, row, &type_map).await?
-                }
-            };
-            if wrote {
-                inserted += 1;
+        let inserted = match self {
+            Self::Sqlite(conn) => insert_sqlite_batch(conn, table, columns, rows).await?,
+            Self::Postgres(conn) => {
+                insert_postgres_batch(conn, table, columns, rows, &type_map).await?
             }
-        }
+        };
         Ok((rows.len(), inserted))
     }
 
@@ -349,13 +357,54 @@ fn parse_text_maybe_json(s: String) -> Value {
     Value::String(s)
 }
 
-/// Returns true if a row was written (false when ignored due to unique conflict).
-async fn insert_sqlite(
+/// SQLite has allowed 32766 bind parameters since 3.32.
+const SQLITE_MAX_BINDS: usize = 32_766;
+/// Postgres protocol limit for bind parameters.
+const POSTGRES_MAX_BINDS: usize = 65_535;
+
+fn max_rows_per_insert(n_cols: usize, max_binds: usize) -> usize {
+    if n_cols == 0 {
+        1
+    } else {
+        (max_binds / n_cols).max(1)
+    }
+}
+
+async fn insert_sqlite_batch(
     conn: &mut SqliteConnection,
     table: &str,
     columns: &[String],
-    row: &Map<String, Value>,
-) -> Result<bool> {
+    rows: &[Map<String, Value>],
+) -> Result<usize> {
+    let chunk = max_rows_per_insert(columns.len(), SQLITE_MAX_BINDS);
+    let mut inserted = 0_usize;
+    for rows in rows.chunks(chunk) {
+        inserted += insert_sqlite_rows(conn, table, columns, rows).await?;
+    }
+    Ok(inserted)
+}
+
+async fn insert_postgres_batch(
+    conn: &mut PgConnection,
+    table: &str,
+    columns: &[String],
+    rows: &[Map<String, Value>],
+    type_map: &std::collections::HashMap<String, String>,
+) -> Result<usize> {
+    let chunk = max_rows_per_insert(columns.len(), POSTGRES_MAX_BINDS);
+    let mut inserted = 0_usize;
+    for rows in rows.chunks(chunk) {
+        inserted += insert_postgres_rows(conn, table, columns, rows, type_map).await?;
+    }
+    Ok(inserted)
+}
+
+async fn insert_sqlite_rows(
+    conn: &mut SqliteConnection,
+    table: &str,
+    columns: &[String],
+    rows: &[Map<String, Value>],
+) -> Result<usize> {
     let mut qb = QueryBuilder::<sqlx::Sqlite>::new(format!("INSERT OR IGNORE INTO \"{table}\" ("));
     for (i, c) in columns.iter().enumerate() {
         if i > 0 {
@@ -363,57 +412,66 @@ async fn insert_sqlite(
         }
         qb.push(format!("\"{c}\""));
     }
-    qb.push(") VALUES (");
-    {
-        let mut separated = qb.separated(", ");
-        for c in columns {
-            let v = row.get(c).unwrap_or(&Value::Null);
-            match v {
-                Value::Null => {
-                    separated.push_bind(None::<String>);
-                }
-                Value::Bool(b) => {
-                    separated.push_bind(if *b { 1_i64 } else { 0_i64 });
-                }
-                Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        separated.push_bind(i);
-                    } else if let Some(f) = n.as_f64() {
-                        separated.push_bind(f);
-                    } else {
-                        separated.push_bind(n.to_string());
-                    }
-                }
-                Value::String(s) => {
-                    if let Some(b64) = s.strip_prefix("base64:") {
-                        separated.push_bind(base64_decode(b64)?);
-                    } else {
-                        separated.push_bind(s.clone());
-                    }
-                }
-                Value::Array(_) | Value::Object(_) => {
-                    separated.push_bind(v.to_string());
-                }
-            }
+    qb.push(") VALUES ");
+    for (ri, row) in rows.iter().enumerate() {
+        if ri > 0 {
+            qb.push(", ");
         }
+        qb.push("(");
+        for (i, c) in columns.iter().enumerate() {
+            if i > 0 {
+                qb.push(", ");
+            }
+            push_sqlite_bind(&mut qb, row.get(c).unwrap_or(&Value::Null))?;
+        }
+        qb.push(")");
     }
-    qb.push(")");
     let result = qb
         .build()
         .execute(&mut *conn)
         .await
         .with_context(|| format!("sqlite insert {table}"))?;
-    Ok(result.rows_affected() > 0)
+    Ok(result.rows_affected() as usize)
 }
 
-/// Returns true if a row was written (false when ignored due to unique conflict).
-async fn insert_postgres(
+fn push_sqlite_bind(qb: &mut QueryBuilder<'_, sqlx::Sqlite>, v: &Value) -> Result<()> {
+    match v {
+        Value::Null => {
+            qb.push_bind(None::<String>);
+        }
+        Value::Bool(b) => {
+            qb.push_bind(if *b { 1_i64 } else { 0_i64 });
+        }
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                qb.push_bind(i);
+            } else if let Some(f) = n.as_f64() {
+                qb.push_bind(f);
+            } else {
+                qb.push_bind(n.to_string());
+            }
+        }
+        Value::String(s) => {
+            if let Some(b64) = s.strip_prefix("base64:") {
+                qb.push_bind(base64_decode(b64)?);
+            } else {
+                qb.push_bind(s.clone());
+            }
+        }
+        Value::Array(_) | Value::Object(_) => {
+            qb.push_bind(v.to_string());
+        }
+    }
+    Ok(())
+}
+
+async fn insert_postgres_rows(
     conn: &mut PgConnection,
     table: &str,
     columns: &[String],
-    row: &Map<String, Value>,
+    rows: &[Map<String, Value>],
     type_map: &std::collections::HashMap<String, String>,
-) -> Result<bool> {
+) -> Result<usize> {
     let mut qb = QueryBuilder::<sqlx::Postgres>::new(format!("INSERT INTO \"{table}\" ("));
     for (i, c) in columns.iter().enumerate() {
         if i > 0 {
@@ -421,25 +479,32 @@ async fn insert_postgres(
         }
         qb.push(format!("\"{c}\""));
     }
-    qb.push(") VALUES (");
-    for (i, c) in columns.iter().enumerate() {
-        if i > 0 {
+    qb.push(") VALUES ");
+    for (ri, row) in rows.iter().enumerate() {
+        if ri > 0 {
             qb.push(", ");
         }
-        let udt = type_map.get(c).map(String::as_str).unwrap_or("text");
-        let v = row.get(c).unwrap_or(&Value::Null);
-        let cast = pg_cast(udt);
         qb.push("(");
-        push_pg_bind(&mut qb, v, udt)?;
-        qb.push(format!("){cast}"));
+        for (i, c) in columns.iter().enumerate() {
+            if i > 0 {
+                qb.push(", ");
+            }
+            let udt = type_map.get(c).map(String::as_str).unwrap_or("text");
+            let v = row.get(c).unwrap_or(&Value::Null);
+            let cast = pg_cast(udt);
+            qb.push("(");
+            push_pg_bind(&mut qb, v, udt)?;
+            qb.push(format!("){cast}"));
+        }
+        qb.push(")");
     }
-    qb.push(") ON CONFLICT DO NOTHING");
+    qb.push(" ON CONFLICT DO NOTHING");
     let result = qb
         .build()
         .execute(&mut *conn)
         .await
         .with_context(|| format!("postgres insert {table}"))?;
-    Ok(result.rows_affected() > 0)
+    Ok(result.rows_affected() as usize)
 }
 
 fn pg_cast(udt: &str) -> String {

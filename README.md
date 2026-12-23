@@ -2,7 +2,7 @@
 
 Migrate **application data** between agentgateway SQLite and PostgreSQL databases.
 
-This tool only copies rows (paged, source is read-only). Re-runs are idempotent:
+This tool only copies rows in batches (source is read-only). Re-runs are idempotent:
 existing target rows are left alone (`INSERT OR IGNORE` / `ON CONFLICT DO NOTHING`).
 It does **not** create schema and does **not** run version upgrades. Both databases
 must already exist with schema created by agentgateway.
