@@ -1,0 +1,38 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+# File-mode config used after migration: AGW serves traffic and reads/writes the target DB.
+# Placeholders rewritten by the e2e harness: database URL, ports, mock LLM base URL.
+config:
+  adminAddr: 0.0.0.0:15000
+  database:
+    url: sqlite:///config/data.db
+
+gateways:
+  default:
+    port: 4000
+
+ui:
+  gateways: default
+
+llm:
+  gateways: default
+  policies:
+    apiKey:
+      mode: strict
+      keys:
+        - key: e2e-test-key
+          metadata:
+            name: e2e
+  models:
+    - name: mock-model
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: mock-model
+        baseUrl: http://127.0.0.1:18080/v1
+
+mcp:
+  targets: []
+
+routes: []

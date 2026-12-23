@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+# Minimal hybrid config for e2e schema bootstrap only. database.url is rewritten at runtime.
+config:
+  adminAddr: 0.0.0.0:15000
+  storage:
+    mode: hybrid
+  database:
+    url: sqlite:///config/data.db
+
+gateways:
+  default:
+    port: 4000
+
+ui:
+  gateways: default
+
+llm:
+  gateways: default
+  policies:
+    apiKey:
+      mode: strict
+      keys: []
+  providers: []
+  models: []
+
+mcp:
+  targets: []
+
+routes: []
