@@ -18,11 +18,15 @@ tool does not upgrade or reconcile schemas.
 Application tables discovered on the source (must also exist on the target).
 `_agentgateway_*_migrations` ledgers are skipped.
 
-## CLI
+## Run with Docker
 
 ```bash
-cargo run -- \
-  --source-db 'sqlite:///path/to/source.db' \
+docker image pull ghcr.io/headwai-gmbh/agentgateway-db-migration:latest
+
+docker container run --rm --network host \
+  -v /path/to/data:/data \
+  ghcr.io/headwai-gmbh/agentgateway-db-migration:latest \
+  --source-db 'sqlite:///data/source.db' \
   --target-db 'postgres://agw:agw@127.0.0.1:5432/agw'
 ```
 
@@ -33,35 +37,10 @@ cargo run -- \
 
 Same direction either way (SQLite↔Postgres, or same backend).
 
-## E2E tests
+`--network host` lets the container reach a Postgres instance on the host.
+Mount every SQLite file the URLs refer to.
 
-Requires Docker images `cr.agentgateway.dev/agentgateway:v1.8.1` and `postgres:19`.
-Tests bootstrap fixture schemas with AGW, migrate, then start AGW on the target DB
-to check that migrated logs are reported and new requests are logged.
-
-```bash
-cargo test --test e2e_migrate -- --nocapture
-```
-
-## Docker
-
-```bash
-docker build -t agentgateway-db-migration .
-docker run --rm --network host \
-  -v /path/to/data:/data \
-  agentgateway-db-migration \
-  --source-db 'sqlite:///data/source.db' \
-  --target-db 'postgres://agw:agw@127.0.0.1:5432/agw'
-```
-
-GitHub Actions runs the tests on every push and pull request. A successful push to `main` publishes `ghcr.io/<owner>/agentgateway-db-migration:main` and `:latest` for `linux/amd64` and `linux/arm64`. Commit SHAs are not published as image tags.
-
-Release images use the tested agentgateway version plus a suffix, for example `1.8.1-1`. Push that value as a git tag to build and publish the same image tag:
-
-```bash
-git tag 1.8.1-1
-git push origin 1.8.1-1
-```
+Pin a release image with a tag such as `1.8.1-1` when you need the build tested against that agentgateway version.
 
 ## License
 
